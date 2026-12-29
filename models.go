@@ -12,6 +12,7 @@ type Client struct {
 	appId        string
 	appSecret    string
 	redirectUrl  string
+	state        string
 	refreshToken string
 	pin          string
 	retryCount   int

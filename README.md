@@ -343,7 +343,8 @@ fyClient := fyersgosdk.SetClientData(appId, appSecret, redirectUrl)
 loginURL := fyClient.GetLoginURL()
 fmt.Println("Please visit:", loginURL)
 
-// Step 3: User authorizes; you get auth code from redirect URL
+// Step 3: User authorizes; you get auth code and state from redirect URL
+// Continue only if the returned state equals fyClient.GetState()
 // Step 4: Exchange auth code for access token (returns JSON string)
 response, err := fyClient.GenerateAccessToken(authCode, fyClient)
 
@@ -363,7 +364,8 @@ All API methods return `(string, error)`; the string is the raw JSON response. U
 | Method | Description |
 |--------|-------------|
 | `SetClientData(appId, appSecret, redirectUrl string) *Client` | Create client for login/refresh. |
-| `GetLoginURL() string` | URL for user to authorize and get auth code. |
+| `GetLoginURL() string` | URL for user to authorize and get auth code. Creates a new `state` each time; use one client per user login. |
+| `GetState() string` | `state` from the last login URL. Compare it with the `state` in the redirect. |
 | `GenerateAccessToken(authToken string, fyClient *Client) (string, error)` | Exchange auth code for access token. |
 | `GenerateAccessTokenFromRefreshToken(refreshToken, pin string, fyClient *Client) (string, error)` | Get new access token from refresh token. |
 | `SetAccessToken(accessToken string) *Client` | Set token on client (optional). |

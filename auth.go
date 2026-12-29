@@ -1,9 +1,13 @@
 package fyersgosdk
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 )
 
 func SetClientData(appId, appSecret, redirectUrl string) *Client {
@@ -22,8 +26,25 @@ func (c *Client) SetAccessToken(accessToken string) *Client {
 	return c
 }
 
+// GetLoginURL returns the login URL with a new state value, or "" if one cannot be generated.
+// Use a separate Client for each user login.
 func (c *Client) GetLoginURL() string {
-	return fmt.Sprintf("%s&client_id=%s&redirect_uri=%s&response_type=%s&state=%s", GenerateAuthCodeURL, c.appId, c.redirectUrl, "code", "sample_state")
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	c.state = hex.EncodeToString(b)
+	return GenerateAuthCodeURL + url.Values{
+		"client_id":     {c.appId},
+		"redirect_uri":  {c.redirectUrl},
+		"response_type": {"code"},
+		"state":         {c.state},
+	}.Encode()
+}
+
+// GetState returns the state sent in the last login URL. Compare it with the state in the redirect.
+func (c *Client) GetState() string {
+	return c.state
 }
 
 func NewFyersModel(appId, accessToken string) *FyersModel {
@@ -45,9 +66,16 @@ func (c *Client) GenerateAccessToken(authToken string, fyClient *Client) (string
 	h := sha256.New()
 	h.Write([]byte(fyClient.appId + ":" + fyClient.appSecret))
 
-	requestBody := fmt.Sprintf(`{"code":"%s","appIdHash":"%s","grant_type":"authorization_code"}`, authToken, fmt.Sprintf("%x", h.Sum(nil)))
+	requestBody, err := json.Marshal(map[string]string{
+		"code":       authToken,
+		"appIdHash":  hex.EncodeToString(h.Sum(nil)),
+		"grant_type": "authorization_code",
+	})
+	if err != nil {
+		return "", err
+	}
 
-	response, err := c.httpClient.DoRaw(http.MethodPost, ValidateAuthCodeURL, []byte(requestBody), nil)
+	response, err := c.httpClient.DoRaw(http.MethodPost, ValidateAuthCodeURL, requestBody, nil)
 	if err != nil {
 		return "", err
 	}
@@ -60,10 +88,18 @@ func (c *Client) GenerateAccessTokenFromRefreshToken(refreshToken, pin string, f
 	h := sha256.New()
 	h.Write([]byte(fyClient.appId + ":" + fyClient.appSecret))
 
-	requestBody := fmt.Sprintf(`{"refresh_token":"%s","appIdHash":"%s","grant_type":"refresh_token","pin":"%s"}`, refreshToken, fmt.Sprintf("%x", h.Sum(nil)), pin)
+	requestBody, err := json.Marshal(map[string]string{
+		"refresh_token": refreshToken,
+		"appIdHash":     hex.EncodeToString(h.Sum(nil)),
+		"grant_type":    "refresh_token",
+		"pin":           pin,
+	})
+	if err != nil {
+		return "", err
+	}
 
 	headers := make(http.Header)
-	response, err := c.httpClient.DoRaw(http.MethodPost, ValidateRefreshTokenURL, []byte(requestBody), headers)
+	response, err := c.httpClient.DoRaw(http.MethodPost, ValidateRefreshTokenURL, requestBody, headers)
 	if err != nil {
 		return "", err
 	}
