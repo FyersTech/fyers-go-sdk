@@ -4,6 +4,7 @@ const (
 	AUTH_ERROR_CODE    = 11001
 	SUBS_ERROR_CODE    = 11011
 	UNSUBS_ERROR_CODE  = 11012
+	PAUSE_ERROR_CODE   = 11031
 	RESUME_ERROR_CODE  = 11031
 	RESUME_ERROR_CODE2 = 11032
 	MODE_ERROR_CODE    = 12001
@@ -47,4 +48,8 @@ const (
 	SYMBOL_LIMIT_EXCEEDED_CODE = 51001
 
 	INDEX_HSM_MAPPING_URL = "https://public.fyers.in/sym_details/index_hsm_mapping.json"
+
+	// Data socket wire protocols, requested as the websocket subprotocol.
+	PROTOCOL_BINARY   = "binary"
+	PROTOCOL_PROTOBUF = "protobuf"
 )

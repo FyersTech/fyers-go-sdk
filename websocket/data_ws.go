@@ -2,10 +2,11 @@ package fyersgosdk
 
 import (
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,8 +18,28 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// messageStrategy encodes outgoing frames and decodes incoming frames for one
+// wire protocol. FyersDataSocket owns the connection and picks a strategy per
+// connection from the subprotocol the server negotiated: binaryStrategy for
+// the HSM binary protocol, protoStrategy for protobuf.
+type messageStrategy interface {
+	// sendOpcode is the websocket frame type used for outgoing messages.
+	sendOpcode() int
+	// convertSymbols maps user symbols to the keys sent to the server
+	// (key -> user symbol). It reports its own errors and returns nil to abort.
+	convertSymbols(symbols []string, dataType string) map[string]string
+	// accessTokenMsg returns the auth frame, or nil when the handshake header
+	// already authenticates the connection.
+	accessTokenMsg() []byte
+	modeMsg(lite bool) []byte
+	subscriptionMsg(keys []string, dataType string) []byte
+	unsubscriptionMsg(keys []string, dataType string) []byte
+	responseMsg(data []byte)
+}
+
 type FyersDataSocket struct {
 	url                  string
+	protocol             string
 	accessToken          string
 	hsmToken             string
 	logPath              string
@@ -36,6 +57,7 @@ type FyersDataSocket struct {
 	updateTick           bool
 	ackCount             int
 	wsRun                *websocket.Conn
+	strategy             messageStrategy
 	writeToFile          bool
 	backgroundFlag       bool
 	updateCount          int
@@ -49,8 +71,10 @@ type FyersDataSocket struct {
 	reconnectDelay       int
 	maxReconnectAttempts int
 	mu                   sync.Mutex
+	writeMu              sync.Mutex
 	connected            bool
 	messageQueue         chan []byte
+	queueOnce            sync.Once
 	stopChan             chan bool
 	stopOnce             sync.Once
 
@@ -63,13 +87,25 @@ type FyersDataSocket struct {
 	lastLtpScrips map[string]int32
 	lastLtpIndex  map[string]int32
 
-	cachedSubscribeSymbols  []string
-	cachedSubscribeDataType string
-	cachedSubscribeDataDict map[string]string
+	// symbolCache keeps the last good symbol conversion per request so a
+	// reconnect can resubscribe even if the symbol-token API is down.
+	symbolCache map[string]map[string]string
 }
 
 const readDeadlineDuration = 30 * time.Second
 
+const (
+	// symbolChunkSize caps the symbols sent in one (un)subscribe frame.
+	symbolChunkSize = 1500
+	// symbolChunkDelay spaces out consecutive (un)subscribe frames.
+	symbolChunkDelay = 500 * time.Millisecond
+)
+
+var errNotConnected = errors.New("websocket not connected")
+
+// NewFyersDataSocket creates a data socket. The optional protocol is the
+// websocket subprotocol to request: PROTOCOL_PROTOBUF or PROTOCOL_BINARY. When
+// omitted or empty, none is requested and the binary protocol is used.
 func NewFyersDataSocket(
 	accessToken string,
 	logPath string,
@@ -81,7 +117,12 @@ func NewFyersDataSocket(
 	onClose func(DataClose),
 	onError func(DataError),
 	onMessage func(DataResponse),
+	protocol ...string,
 ) *FyersDataSocket {
+	var subprotocol string
+	if len(protocol) > 0 {
+		subprotocol = protocol[0]
+	}
 	fieldMappings, err := loadFieldMappingsOnce()
 	if err != nil {
 		fmt.Printf("Failed to load field mappings: %v\n", err)
@@ -95,7 +136,8 @@ func NewFyersDataSocket(
 		maxReconnectAttempts = reconnectRetry
 	}
 	return &FyersDataSocket{
-		url:                  "wss://socket.fyers.in/hsm/v1-5/prod",
+		url:                  "wss://socket.fyers.in/versova-quotes/cug",
+		protocol:             subprotocol,
 		accessToken:          accessToken,
 		hsmToken:             "",
 		logPath:              logPath,
@@ -135,6 +177,7 @@ func NewFyersDataSocket(
 		fieldMappings:        fieldMappings,
 		lastLtpScrips:        make(map[string]int32),
 		lastLtpIndex:         make(map[string]int32),
+		symbolCache:          make(map[string]map[string]string),
 	}
 }
 
@@ -414,41 +457,66 @@ func (f *FyersDataSocket) AccessTokenToHSMToken() bool {
 	return false
 }
 
+// newStrategy returns the message strategy for the negotiated subprotocol.
+func (f *FyersDataSocket) newStrategy(subprotocol string) messageStrategy {
+	if subprotocol == PROTOCOL_PROTOBUF {
+		return newProtoStrategy(f)
+	}
+	return &binaryStrategy{f: f}
+}
+
+// currentStrategy returns the strategy of the live connection, or nil before
+// the first successful Connect.
+func (f *FyersDataSocket) currentStrategy() messageStrategy {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.strategy
+}
+
 func (f *FyersDataSocket) Connect() error {
 	if !f.AccessTokenToHSMToken() {
 		return fmt.Errorf("failed to get HSM token")
 	}
 
+	switch f.protocol {
+	case "", PROTOCOL_BINARY, PROTOCOL_PROTOBUF:
+	default:
+		return fmt.Errorf("invalid protocol %q: use %q or %q", f.protocol, PROTOCOL_PROTOBUF, PROTOCOL_BINARY)
+	}
+
 	dialer := websocket.Dialer{}
-	conn, _, err := dialer.Dial(f.url, nil)
+	if f.protocol != "" {
+		dialer.Subprotocols = []string{f.protocol}
+	}
+	header := http.Header{"Authorization": []string{f.accessToken}}
+	conn, _, err := dialer.Dial(f.url, header)
 	if err != nil {
 		return err
 	}
+	// No fallback: a caller that asked for protobuf must not silently get binary.
+	if f.protocol == PROTOCOL_PROTOBUF && conn.Subprotocol() != PROTOCOL_PROTOBUF {
+		conn.Close()
+		return fmt.Errorf("server did not accept protobuf (negotiated subprotocol: %q)", conn.Subprotocol())
+	}
+	strategy := f.newStrategy(conn.Subprotocol())
 
 	f.mu.Lock()
-	_ = f.reconnectAttempts > 0
 	f.wsRun = conn
+	f.strategy = strategy
 	f.connected = true
 	f.reconnectAttempts = 0
 	f.reconnectDelay = 0
 	f.mu.Unlock()
 
-	go f.processMessageQueue()
+	f.queueOnce.Do(func() { go f.processMessageQueue() })
 
-	authMsg := f.createAuthMessage()
-	err = f.wsRun.WriteMessage(websocket.BinaryMessage, authMsg)
-	if err != nil {
-		return err
+	if authMsg := strategy.accessTokenMsg(); authMsg != nil {
+		if err := f.send(authMsg); err != nil {
+			return err
+		}
 	}
 
-	var modeMsg []byte
-	if f.lite {
-		modeMsg = f.createLiteModeMessage()
-	} else {
-		modeMsg = f.createFullModeMessage()
-	}
-	err = f.wsRun.WriteMessage(websocket.BinaryMessage, modeMsg)
-	if err != nil {
+	if err := f.send(strategy.modeMsg(f.lite)); err != nil {
 		return err
 	}
 
@@ -461,40 +529,54 @@ func (f *FyersDataSocket) Connect() error {
 	return nil
 }
 
-func (f *FyersDataSocket) createAuthMessage() []byte {
-	bufferSize := 18 + len(f.hsmToken) + len(f.source)
+// write sends one frame on the live connection. gorilla/websocket allows a
+// single concurrent writer, so every write goes through writeMu.
+func (f *FyersDataSocket) write(messageType int, data []byte) error {
+	f.mu.Lock()
+	conn, connected := f.wsRun, f.connected
+	f.mu.Unlock()
+	if conn == nil || !connected {
+		return errNotConnected
+	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	return conn.WriteMessage(messageType, data)
+}
 
-	buffer := make([]byte, 0, bufferSize)
+// send writes data with the frame type of the active strategy.
+func (f *FyersDataSocket) send(data []byte) error {
+	strategy := f.currentStrategy()
+	if strategy == nil {
+		return errNotConnected
+	}
+	return f.write(strategy.sendOpcode(), data)
+}
 
-	lengthBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(lengthBytes, uint16(bufferSize-2))
-	buffer = append(buffer, lengthBytes...)
+func (f *FyersDataSocket) emitMessage(msg DataResponse) {
+	if f.OnMessage != nil {
+		f.OnMessage(msg)
+	}
+}
 
-	buffer = append(buffer, 1)
+func (f *FyersDataSocket) emitError(msg DataError) {
+	if f.OnError != nil {
+		f.OnError(msg)
+	}
+}
 
-	buffer = append(buffer, 4)
+// responseOutput formats a cached feed and delivers it to OnMessage.
+func (f *FyersDataSocket) responseOutput(cached map[string]interface{}, dataType string) {
+	if out := f.applyPrecisionAndMultiplier(cached, dataType); out != nil {
+		f.emitMessage(DataResponse(out))
+	}
+}
 
-	buffer = append(buffer, 1)
-	tokenLenBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(tokenLenBytes, uint16(len(f.hsmToken)))
-	buffer = append(buffer, tokenLenBytes...)
-	buffer = append(buffer, []byte(f.hsmToken)...)
-
-	buffer = append(buffer, 2)
-	buffer = append(buffer, 0, 1)
-	buffer = append(buffer, '1')
-
-	buffer = append(buffer, 3)
-	buffer = append(buffer, 0, 1)
-	buffer = append(buffer, 1)
-
-	buffer = append(buffer, 4)
-	sourceLenBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(sourceLenBytes, uint16(len(f.source)))
-	buffer = append(buffer, sourceLenBytes...)
-	buffer = append(buffer, []byte(f.source)...)
-
-	return buffer
+// lookupSymbol returns the user symbol subscribed for a server key.
+func (f *FyersDataSocket) lookupSymbol(key string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	symbol, ok := f.symbolDict[key]
+	return symbol, ok
 }
 
 func (f *FyersDataSocket) readMessages() {
@@ -520,7 +602,6 @@ func (f *FyersDataSocket) readMessages() {
 			f.connected = false
 			restartFlag := f.restartFlag
 			maxAttempts := f.maxReconnectAttempts
-			_ = f.reconnectAttempts
 			f.mu.Unlock()
 
 			if f.OnError != nil {
@@ -546,7 +627,9 @@ func (f *FyersDataSocket) readMessages() {
 			return
 		}
 
-		f.handleMessage(message)
+		if strategy := f.currentStrategy(); strategy != nil {
+			strategy.responseMsg(message)
+		}
 	}
 }
 
@@ -573,9 +656,6 @@ func (f *FyersDataSocket) runReconnectLoop(maxAttempts int) {
 			return
 		}
 
-		attemptNum := attempts + 1
-		_ = attemptNum
-
 		f.mu.Lock()
 		delay := f.reconnectDelay
 		if attempts%5 == 0 {
@@ -587,7 +667,6 @@ func (f *FyersDataSocket) runReconnectLoop(maxAttempts int) {
 		if delay > 0 {
 			select {
 			case <-f.stopChan:
-
 				return
 			case <-time.After(time.Duration(delay) * time.Second):
 			}
@@ -599,12 +678,9 @@ func (f *FyersDataSocket) runReconnectLoop(maxAttempts int) {
 		f.clearTopicIDMapsLocked()
 		f.mu.Unlock()
 
-		err := f.Connect()
-		if err == nil {
-
+		if err := f.Connect(); err == nil {
 			return
 		}
-
 	}
 }
 
@@ -617,533 +693,6 @@ func (f *FyersDataSocket) clearTopicIDMapsLocked() {
 	f.liteResp = make(map[string]interface{})
 	f.lastLtpScrips = make(map[string]int32)
 	f.lastLtpIndex = make(map[string]int32)
-}
-
-func (f *FyersDataSocket) handleMessage(message []byte) {
-
-	if len(message) < 3 {
-		if f.OnError != nil {
-			f.OnError(DataError{"error": "Message too short"})
-		}
-		return
-	}
-
-	_, respType := binary.BigEndian.Uint16(message[:2]), message[2]
-
-	switch respType {
-	case 1:
-		f.handleAuthResponse(message)
-	case 4:
-		f.handleSubscribeResponse(message)
-	case 5:
-		f.handleUnsubscribeResponse(message)
-	case 6:
-		f.handleDataFeedResponse(message)
-	case 7, 8:
-		f.handleResumePauseResponse(message, int(respType))
-	case 12:
-		f.handleLiteFullModeResponse(message)
-	case CUSTOM_MSG_RESP_TYPE:
-		f.handleCustomMessage(message)
-	default:
-
-	}
-}
-
-// refTypeToType maps a custom message's refType (the wire response type of the
-// related request) to the SDK's "type" string. Unmapped values fall back to
-// CUSTOM_MSG_TYPE.
-var refTypeToType = map[byte]string{
-	1: AUTH_TYPE,
-	4: SUBS_TYPE,
-	5: UNSUBS_TYPE,
-	7: CH_PAUSE_TYPE,
-	8: CH_RESUME_TYPE,
-}
-
-// customMessage is a decoded HSM custom message frame (response type 51).
-type customMessage struct {
-	Code    int32
-	Message string
-	RefType byte
-}
-
-// parseCustomMessage decodes an HSM custom message frame (response type 51).
-//
-// Layout: [packetLen:2][respType:1][fieldCount:1] then, per field,
-// [fieldID:1][fieldLen:2][value:fieldLen]. Field 1 is the code (int32),
-// field 2 the message (UTF-8) and field 3 the refType. Unknown field ids are
-// skipped for forward compatibility.
-func parseCustomMessage(data []byte) (customMessage, error) {
-	var out customMessage
-	if len(data) < 4 || data[2] != CUSTOM_MSG_RESP_TYPE {
-		return out, fmt.Errorf("not a custom message frame")
-	}
-	end := 2 + int(binary.BigEndian.Uint16(data[0:2]))
-	if end > len(data) {
-		return out, fmt.Errorf("truncated frame")
-	}
-	offset := 4
-	for i := 0; i < int(data[3]); i++ {
-		if offset+3 > end {
-			return out, fmt.Errorf("truncated field header")
-		}
-		fieldID := data[offset]
-		fieldLength := int(binary.BigEndian.Uint16(data[offset+1 : offset+3]))
-		offset += 3
-		if offset+fieldLength > end {
-			return out, fmt.Errorf("truncated field value")
-		}
-		value := data[offset : offset+fieldLength]
-		offset += fieldLength
-
-		switch {
-		case fieldID == 1 && fieldLength == 4:
-			out.Code = int32(binary.BigEndian.Uint32(value))
-		case fieldID == 2:
-			out.Message = string(value)
-		case fieldID == 3 && fieldLength == 1:
-			out.RefType = value[0]
-		}
-	}
-	return out, nil
-}
-
-// handleCustomMessage decodes a custom message (response type 51) and delivers
-// it to OnError, preserving the server-provided code and message. A malformed
-// frame is dropped, consistent with the other response handlers.
-func (f *FyersDataSocket) handleCustomMessage(data []byte) {
-	msg, err := parseCustomMessage(data)
-	if err != nil {
-		return
-	}
-
-	msgType, ok := refTypeToType[msg.RefType]
-	if !ok {
-		msgType = CUSTOM_MSG_TYPE
-	}
-
-	if f.OnError != nil {
-		f.OnError(DataError{
-			"type":    msgType,
-			"code":    int(msg.Code),
-			"message": msg.Message,
-			"s":       ERROR,
-		})
-	}
-}
-
-func (f *FyersDataSocket) handleAuthResponse(data []byte) {
-	if len(data) < 4 {
-		return
-	}
-
-	offset := 4
-	if offset+1 >= len(data) {
-		return
-	}
-	offset += 1
-
-	if offset+2 >= len(data) {
-		return
-	}
-	fieldLength := binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	if offset+int(fieldLength) > len(data) {
-		return
-	}
-	stringVal := string(data[offset : offset+int(fieldLength)])
-	offset += int(fieldLength)
-
-	if stringVal == "K" {
-		if f.OnMessage != nil {
-			f.OnMessage(DataResponse{
-				"type":    AUTH_TYPE,
-				"code":    SUCCESS_CODE,
-				"message": AUTH_SUCCESS,
-				"s":       SUCCESS,
-			})
-		}
-	} else {
-		if f.OnError != nil {
-			f.OnError(DataError{
-				"type":    AUTH_TYPE,
-				"code":    AUTH_ERROR_CODE,
-				"message": AUTH_FAIL,
-				"s":       ERROR,
-			})
-		}
-	}
-
-	if offset+1+2+4 <= len(data) {
-		offset += 1
-		offset += 2
-		f.ackCount = int(binary.BigEndian.Uint32(data[offset : offset+4]))
-	}
-}
-
-func (f *FyersDataSocket) handleSubscribeResponse(data []byte) {
-	if len(data) < 5 {
-		return
-	}
-
-	offset := 5
-	if offset+2 >= len(data) {
-		return
-	}
-	fieldLength := binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	if offset+int(fieldLength) > len(data) {
-		return
-	}
-	stringVal := string(data[offset : offset+int(fieldLength)])
-
-	if stringVal == "K" {
-		if f.OnMessage != nil {
-			f.OnMessage(DataResponse{
-				"type":    SUBS_TYPE,
-				"code":    SUCCESS_CODE,
-				"message": SUBSCRIBE_SUCCESS,
-				"s":       SUCCESS,
-			})
-		}
-	} else {
-		if f.OnError != nil {
-			f.OnError(DataError{
-				"type":    SUBS_TYPE,
-				"code":    SUBS_ERROR_CODE,
-				"message": SUBSCRIBE_FAIL,
-				"s":       ERROR,
-			})
-		}
-	}
-}
-
-func (f *FyersDataSocket) handleUnsubscribeResponse(data []byte) {
-	if len(data) < 5 {
-		return
-	}
-
-	offset := 5
-	if offset+2 >= len(data) {
-		return
-	}
-	fieldLength := binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	if offset+int(fieldLength) > len(data) {
-		return
-	}
-	stringVal := string(data[offset : offset+int(fieldLength)])
-
-	if stringVal == "K" {
-		if f.OnMessage != nil {
-			f.OnMessage(DataResponse{
-				"type":    UNSUBS_TYPE,
-				"code":    SUCCESS_CODE,
-				"message": UNSUBSCRIBE_SUCCESS,
-				"s":       SUCCESS,
-			})
-		}
-	} else {
-		if f.OnError != nil {
-			f.OnError(DataError{
-				"type":    UNSUBS_TYPE,
-				"code":    UNSUBS_ERROR_CODE,
-				"message": UNSUBSCRIBE_FAIL,
-				"s":       ERROR,
-			})
-		}
-	}
-}
-
-func (f *FyersDataSocket) handleDataFeedResponse(data []byte) {
-	fieldMappings := f.fieldMappings
-	if fieldMappings == nil {
-		if f.OnError != nil {
-			f.OnError(DataError{"error": "Field mappings not loaded"})
-		}
-		return
-	}
-
-	if len(data) < 9 {
-		return
-	}
-
-	if f.ackCount > 0 {
-		f.updateCount++
-		messageNum := binary.BigEndian.Uint32(data[3:7])
-		if f.updateCount == f.ackCount {
-			ackMsg := f.createAcknowledgmentMessage(int(messageNum))
-			f.messageQueue <- ackMsg
-			f.updateCount = 0
-		}
-	}
-
-	scripCount := binary.BigEndian.Uint16(data[7:9])
-	offset := 9
-
-	for i := 0; i < int(scripCount); i++ {
-		if offset >= len(data) {
-			break
-		}
-
-		dataType := data[offset]
-		offset++
-
-		if dataType == 83 {
-			offset = f.handleSnapshotData(data, offset, fieldMappings)
-		} else if dataType == 85 {
-			offset = f.handleFullModeData(data, offset, fieldMappings)
-		} else if dataType == 76 {
-			offset = f.handleLiteModeData(data, offset, fieldMappings)
-		}
-	}
-}
-
-func (f *FyersDataSocket) handleSnapshotData(data []byte, offset int, fieldMappings map[string][]string) int {
-	if offset+2 >= len(data) {
-		return offset
-	}
-
-	topicID := binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	if offset+1 >= len(data) {
-		return offset
-	}
-	topicNameLen := data[offset]
-	offset++
-
-	if offset+int(topicNameLen) > len(data) {
-		return offset
-	}
-	topicName := string(data[offset : offset+int(topicNameLen)])
-	offset += int(topicNameLen)
-
-	var dataType string
-	var fieldNames []string
-
-	if strings.HasPrefix(topicName, "dp") {
-		dataType = "depth"
-		fieldNames = fieldMappings["depthvalue"]
-		f.dpSym[topicID] = topicName
-		f.resp[topicName] = make(map[string]interface{})
-	} else if strings.HasPrefix(topicName, "if") {
-		dataType = "index"
-		fieldNames = fieldMappings["index_val"]
-		f.indexSym[topicID] = topicName
-		f.resp[topicName] = make(map[string]interface{})
-	} else if strings.HasPrefix(topicName, "sf") {
-		dataType = "scrips"
-		fieldNames = fieldMappings["data_val"]
-		f.scripsSym[topicID] = topicName
-		f.resp[topicName] = make(map[string]interface{})
-	} else {
-		return offset
-	}
-
-	if offset+1 >= len(data) {
-		return offset
-	}
-	fieldCount := data[offset]
-	offset++
-
-	for i := 0; i < int(fieldCount); i++ {
-		if offset+4 > len(data) {
-			break
-		}
-		value := int32(binary.BigEndian.Uint32(data[offset : offset+4]))
-		offset += 4
-
-		if value != -2147483648 && i < len(fieldNames) {
-			f.resp[topicName][fieldNames[i]] = value
-		}
-	}
-
-	offset += 2
-
-	if offset+3 <= len(data) {
-		multiplier := binary.BigEndian.Uint16(data[offset : offset+2])
-		offset += 2
-		precision := data[offset]
-		offset++
-
-		f.resp[topicName]["multiplier"] = multiplier
-		f.resp[topicName]["precision"] = precision
-	}
-
-	valNames := []string{"exchange", "exchange_token", "symbol"}
-	for _, valName := range valNames {
-		if offset+1 <= len(data) {
-			stringLen := data[offset]
-			offset++
-			if offset+int(stringLen) <= len(data) {
-				stringData := string(data[offset : offset+int(stringLen)])
-				f.resp[topicName][valName] = stringData
-				offset += int(stringLen)
-			}
-		}
-	}
-
-	f.resp[topicName]["type"] = dataType
-	if symbol, exists := f.symbolDict[topicName]; exists {
-		f.resp[topicName]["symbol"] = symbol
-	}
-
-	processedResponse := f.applyPrecisionAndMultiplier(f.resp[topicName], dataType)
-
-	if f.OnMessage != nil {
-		f.OnMessage(DataResponse(processedResponse))
-	}
-
-	if dataType == "scrips" {
-		if ltp, ok := f.resp[topicName]["ltp"].(int32); ok {
-			f.lastLtpScrips[topicName] = ltp
-		}
-	} else if dataType == "index" {
-		if ltp, ok := f.resp[topicName]["ltp"].(int32); ok {
-			f.lastLtpIndex[topicName] = ltp
-		}
-	}
-
-	return offset
-}
-
-var fullModeTickRelevantScrips = map[string]bool{
-	"ltp": true, "vol_traded_today": true, "bid_size": true, "ask_size": true,
-	"bid_price": true, "ask_price": true, "last_traded_qty": true, "avg_trade_price": true,
-	"low_price": true, "high_price": true, "open_price": true, "prev_close_price": true,
-	"OI": true, "lower_ckt": true, "upper_ckt": true,
-}
-
-var fullModeTickRelevantIndex = map[string]bool{
-	"ltp": true, "prev_close_price": true, "high_price": true, "low_price": true, "open_price": true,
-}
-
-func (f *FyersDataSocket) handleFullModeData(data []byte, offset int, fieldMappings map[string][]string) int {
-	if offset+2 >= len(data) {
-		return offset
-	}
-
-	topicID := binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	if offset+1 >= len(data) {
-		return offset
-	}
-	fieldCount := data[offset]
-	offset++
-
-	sfFlag, idxFlag, dpFlag := false, false, false
-	f.updateTick = false
-
-	for i := 0; i < int(fieldCount); i++ {
-		if offset+4 > len(data) {
-			break
-		}
-		value := int32(binary.BigEndian.Uint32(data[offset : offset+4]))
-		offset += 4
-
-		if topicName, exists := f.scripsSym[topicID]; exists {
-			if i < len(fieldMappings["data_val"]) {
-				fieldName := fieldMappings["data_val"][i]
-				if existingValue, hasValue := f.resp[topicName][fieldName]; hasValue {
-					if existingValue != value && value != -2147483648 {
-						f.resp[topicName][fieldName] = value
-						if fullModeTickRelevantScrips[fieldName] {
-							f.updateTick = true
-						}
-					}
-				} else if value != -2147483648 {
-					f.resp[topicName][fieldName] = value
-					if fullModeTickRelevantScrips[fieldName] {
-						f.updateTick = true
-					}
-				}
-			}
-			sfFlag = true
-		} else if topicName, exists := f.indexSym[topicID]; exists {
-			if i < len(fieldMappings["index_val"]) {
-				fieldName := fieldMappings["index_val"][i]
-				if existingValue, hasValue := f.resp[topicName][fieldName]; hasValue {
-					if existingValue != value && value != -2147483648 {
-						f.resp[topicName][fieldName] = value
-						if fullModeTickRelevantIndex[fieldName] {
-							f.updateTick = true
-						}
-					}
-				} else if value != -2147483648 {
-					f.resp[topicName][fieldName] = value
-					if fullModeTickRelevantIndex[fieldName] {
-						f.updateTick = true
-					}
-				}
-			}
-			idxFlag = true
-		} else if topicName, exists := f.dpSym[topicID]; exists {
-			if i < len(fieldMappings["depthvalue"]) {
-				fieldName := fieldMappings["depthvalue"][i]
-				if existingValue, hasValue := f.resp[topicName][fieldName]; hasValue {
-					if existingValue != value && value != -2147483648 {
-						f.resp[topicName][fieldName] = value
-						f.updateTick = true
-					}
-				} else if value != -2147483648 {
-					f.resp[topicName][fieldName] = value
-					f.updateTick = true
-				}
-			}
-			dpFlag = true
-		}
-	}
-
-	if f.updateTick {
-		if sfFlag {
-			if topicName, exists := f.scripsSym[topicID]; exists {
-
-				if _, hasPrecision := f.resp[topicName]["precision"]; !hasPrecision {
-
-					f.resp[topicName]["precision"] = uint8(2)
-					f.resp[topicName]["multiplier"] = uint16(100)
-				}
-				processedResponse := f.applyPrecisionAndMultiplier(f.resp[topicName], "scrips")
-				if f.OnMessage != nil {
-					f.OnMessage(DataResponse(processedResponse))
-				}
-			}
-		} else if idxFlag {
-			if topicName, exists := f.indexSym[topicID]; exists {
-
-				if _, hasPrecision := f.resp[topicName]["precision"]; !hasPrecision {
-
-					f.resp[topicName]["precision"] = uint8(2)
-					f.resp[topicName]["multiplier"] = uint16(100)
-				}
-				processedResponse := f.applyPrecisionAndMultiplier(f.resp[topicName], "index")
-				if f.OnMessage != nil {
-					f.OnMessage(DataResponse(processedResponse))
-				}
-			}
-		} else if dpFlag {
-			if topicName, exists := f.dpSym[topicID]; exists {
-
-				if _, hasPrecision := f.resp[topicName]["precision"]; !hasPrecision {
-
-					f.resp[topicName]["precision"] = uint8(2)
-					f.resp[topicName]["multiplier"] = uint16(100)
-				}
-				processedResponse := f.applyPrecisionAndMultiplier(f.resp[topicName], "depth")
-				if f.OnMessage != nil {
-					f.OnMessage(DataResponse(processedResponse))
-				}
-			}
-		}
-	}
-
-	return offset
 }
 
 type FloatSDK float64
@@ -1159,12 +708,34 @@ func (f FloatSDK) MarshalJSON() ([]byte, error) {
 	return json.Marshal(v)
 }
 
-func asFloat64(v interface{}) (float64, bool) {
+// rawNumber converts an integer feed value (int32 from the binary protocol,
+// int64 from protobuf, or a precision/multiplier field) to float64.
+func rawNumber(v interface{}) (float64, bool) {
 	switch n := v.(type) {
 	case int:
 		return float64(n), true
 	case int32:
 		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func asFloat64(v interface{}) (float64, bool) {
+	if n, ok := rawNumber(v); ok {
+		return n, true
+	}
+	switch n := v.(type) {
 	case float64:
 		return n, true
 	case FloatSDK:
@@ -1174,27 +745,44 @@ func asFloat64(v interface{}) (float64, bool) {
 	}
 }
 
+var scripsPrecisionFields = map[string]bool{
+	"ltp": true, "bid_price": true, "ask_price": true, "avg_trade_price": true,
+	"low_price": true, "high_price": true, "open_price": true, "prev_close_price": true,
+}
+
+// indexPrecisionPositions are the index_val positions holding prices.
+var indexPrecisionPositions = map[int]bool{0: true, 1: true, 3: true, 4: true, 5: true}
+
+// depthPricePositions is the number of leading depthvalue fields holding prices.
+const depthPricePositions = 10
+
+// applyPrecisionAndMultiplier converts a cached feed into the user-facing
+// response. It returns nil when there is nothing to send.
 func (f *FyersDataSocket) applyPrecisionAndMultiplier(response map[string]interface{}, dataType string) map[string]interface{} {
-	precision, precisionOk := response["precision"].(uint8)
-	multiplier, multiplierOk := response["multiplier"].(uint16)
+	precision, precisionOk := rawNumber(response["precision"])
+	multiplier, multiplierOk := rawNumber(response["multiplier"])
 
 	if !precisionOk || !multiplierOk {
 		return response
 	}
 
-	precisionCalcValue := []string{
-		"ltp", "bid_price", "ask_price", "avg_trade_price", "low_price",
-		"high_price", "open_price", "prev_close_price",
+	scale := math.Pow(10, precision) * multiplier
+	scaled := func(value interface{}) interface{} {
+		if n, ok := rawNumber(value); ok {
+			return FloatSDK(n / scale)
+		}
+		return value
 	}
 
 	newResponse := make(map[string]interface{})
 
 	if f.lite {
-		if ltp, exists := response["ltp"]; exists {
-			if intValue, ok := ltp.(int32); ok {
-				newResponse["ltp"] = FloatSDK(float64(intValue) / (math.Pow(10, float64(precision)) * float64(multiplier)))
-			}
+		// A snapshot can arrive without ltp; skip it, the next tick fills it.
+		ltp, exists := response["ltp"]
+		if !exists {
+			return nil
 		}
+		newResponse["ltp"] = scaled(ltp)
 
 		if symbol, exists := response["symbol"]; exists {
 			symbolStr, _ := symbol.(string)
@@ -1212,137 +800,84 @@ func (f *FyersDataSocket) applyPrecisionAndMultiplier(response map[string]interf
 			newResponse["symbol"] = symbolStr
 		}
 		newResponse["type"] = "sf"
-	} else {
-		switch dataType {
-		case "scrips":
-			fieldMappings := f.fieldMappings
-			if fieldMappings != nil {
-				for _, fieldName := range fieldMappings["data_val"] {
-					if value, exists := response[fieldName]; exists {
-						if intValue, ok := value.(int32); ok {
-							needsPrecision := false
-							for _, precisionField := range precisionCalcValue {
-								if fieldName == precisionField {
-									needsPrecision = true
-									break
-								}
-							}
-							if needsPrecision && fieldName != "upper_ckt" && fieldName != "lower_ckt" {
-								newResponse[fieldName] = FloatSDK(float64(intValue) / (math.Pow(10, float64(precision)) * float64(multiplier)))
-							} else {
-								newResponse[fieldName] = value
-							}
-						} else {
-							newResponse[fieldName] = value
-						}
-					}
+		return newResponse
+	}
+
+	switch dataType {
+	case "scrips":
+		for _, fieldName := range f.fieldMappings["data_val"] {
+			if value, exists := response[fieldName]; exists {
+				if scripsPrecisionFields[fieldName] {
+					newResponse[fieldName] = scaled(value)
+				} else {
+					newResponse[fieldName] = value
 				}
 			}
-			newResponse["lower_ckt"] = 0
-			newResponse["upper_ckt"] = 0
-			delete(newResponse, "OI")
-			delete(newResponse, "Yhigh")
-			delete(newResponse, "Ylow")
-			newResponse["type"] = "sf"
-			if symbol, exists := newResponse["symbol"]; exists {
-				symbolStr := symbol.(string)
-				if !strings.Contains(symbolStr, ":") {
-					symbolStr = "NSE:" + symbolStr
-				}
-				newResponse["symbol"] = symbolStr
-			}
-			if ltp, ltpOk := asFloat64(newResponse["ltp"]); ltpOk {
-				if prevClose, prevCloseOk := asFloat64(newResponse["prev_close_price"]); prevCloseOk && prevClose != 0 {
-					change := ltp - prevClose
-					changePercent := (change / prevClose) * 100
-					newResponse["ch"] = FloatSDK(math.Round(change*10000) / 10000)
-					newResponse["chp"] = FloatSDK(math.Round(changePercent*10000) / 10000)
-				}
-			}
-		case "index":
-			fieldMappings := f.fieldMappings
-			if fieldMappings != nil {
-				for _, fieldName := range fieldMappings["index_val"] {
-					if value, exists := response[fieldName]; exists {
-						if intValue, ok := value.(int32); ok {
-							needsPrecision := false
-							for i, indexField := range fieldMappings["index_val"] {
-								if fieldName == indexField && (i == 0 || i == 1 || i == 3 || i == 4 || i == 5) {
-									needsPrecision = true
-									break
-								}
-							}
-							if needsPrecision {
-								newResponse[fieldName] = FloatSDK(float64(intValue) / (math.Pow(10, float64(precision)) * float64(multiplier)))
-							} else {
-								newResponse[fieldName] = value
-							}
-						} else {
-							newResponse[fieldName] = value
-						}
-					}
-				}
-			}
-			newResponse["type"] = "if"
-			if ltp, ltpOk := asFloat64(newResponse["ltp"]); ltpOk {
-				if prevClose, prevCloseOk := asFloat64(newResponse["prev_close_price"]); prevCloseOk && prevClose != 0 {
-					change := ltp - prevClose
-					changePercent := (change / prevClose) * 100
-					newResponse["ch"] = FloatSDK(math.Round(change*100) / 100)
-					newResponse["chp"] = FloatSDK(math.Round(changePercent*100) / 100)
-				}
-			}
-		case "depth":
-			fieldMappings := f.fieldMappings
-			if fieldMappings != nil {
-				for i, fieldName := range fieldMappings["depthvalue"] {
-					if value, exists := response[fieldName]; exists {
-						if intValue, ok := value.(int32); ok {
-							if i < 10 {
-								newResponse[fieldName] = FloatSDK(float64(intValue) / (math.Pow(10, float64(precision)) * float64(multiplier)))
-							} else {
-								newResponse[fieldName] = value
-							}
-						} else {
-							newResponse[fieldName] = value
-						}
-					}
-				}
-			}
-			newResponse["type"] = "dp"
 		}
+		newResponse["lower_ckt"] = 0
+		newResponse["upper_ckt"] = 0
+		delete(newResponse, "OI")
+		delete(newResponse, "Yhigh")
+		delete(newResponse, "Ylow")
+		newResponse["type"] = "sf"
+		if symbolStr, ok := newResponse["symbol"].(string); ok && !strings.Contains(symbolStr, ":") {
+			newResponse["symbol"] = "NSE:" + symbolStr
+		}
+		if ltp, ltpOk := asFloat64(newResponse["ltp"]); ltpOk {
+			if prevClose, prevCloseOk := asFloat64(newResponse["prev_close_price"]); prevCloseOk && prevClose != 0 {
+				change := ltp - prevClose
+				changePercent := (change / prevClose) * 100
+				newResponse["ch"] = FloatSDK(math.Round(change*10000) / 10000)
+				newResponse["chp"] = FloatSDK(math.Round(changePercent*10000) / 10000)
+			}
+		}
+	case "index":
+		for i, fieldName := range f.fieldMappings["index_val"] {
+			if value, exists := response[fieldName]; exists {
+				if indexPrecisionPositions[i] {
+					newResponse[fieldName] = scaled(value)
+				} else {
+					newResponse[fieldName] = value
+				}
+			}
+		}
+		newResponse["type"] = "if"
+		if ltp, ltpOk := asFloat64(newResponse["ltp"]); ltpOk {
+			if prevClose, prevCloseOk := asFloat64(newResponse["prev_close_price"]); prevCloseOk && prevClose != 0 {
+				change := ltp - prevClose
+				changePercent := (change / prevClose) * 100
+				newResponse["ch"] = FloatSDK(math.Round(change*100) / 100)
+				newResponse["chp"] = FloatSDK(math.Round(changePercent*100) / 100)
+			}
+		}
+		// Index volume is optional: send it only when present and non-zero.
+		if vol, ok := rawNumber(response["vol_traded_today"]); ok && vol != 0 {
+			newResponse["vol_traded_today"] = response["vol_traded_today"]
+			if diff, ok := rawNumber(response["vtt_diff"]); ok && diff != 0 {
+				newResponse["vtt_diff"] = response["vtt_diff"]
+			}
+		}
+	case "depth":
+		for i, fieldName := range f.fieldMappings["depthvalue"] {
+			if value, exists := response[fieldName]; exists {
+				if i < depthPricePositions {
+					newResponse[fieldName] = scaled(value)
+				} else {
+					newResponse[fieldName] = value
+				}
+			}
+		}
+		newResponse["type"] = "dp"
 	}
 	return newResponse
-}
-
-func (f *FyersDataSocket) createAcknowledgmentMessage(messageNumber int) []byte {
-	buffer := make([]byte, 0, 10)
-
-	buffer = append(buffer, 0, 0)
-
-	buffer = append(buffer, 6)
-
-	msgNumBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(msgNumBytes, uint32(messageNumber))
-	buffer = append(buffer, msgNumBytes...)
-
-	length := len(buffer) - 2
-	binary.BigEndian.PutUint16(buffer[:2], uint16(length))
-
-	return buffer
 }
 
 func (f *FyersDataSocket) processMessageQueue() {
 	for {
 		select {
 		case msg := <-f.messageQueue:
-			if f.wsRun != nil && f.connected {
-				err := f.wsRun.WriteMessage(websocket.BinaryMessage, msg)
-				if err != nil {
-					if f.OnError != nil {
-						f.OnError(DataError{"error": err.Error()})
-					}
-				}
+			if err := f.send(msg); err != nil && !errors.Is(err, errNotConnected) {
+				f.emitError(DataError{"error": err.Error()})
 			}
 		case <-f.stopChan:
 			return
@@ -1350,214 +885,69 @@ func (f *FyersDataSocket) processMessageQueue() {
 	}
 }
 
-func (f *FyersDataSocket) createLiteModeMessage() []byte {
-	buffer := make([]byte, 0, 20)
-
-	buffer = append(buffer, 0, 0)
-
-	buffer = append(buffer, 12)
-
-	buffer = append(buffer, 2)
-
-	buffer = append(buffer, 1)
-	buffer = append(buffer, 0, 8)
-	channelBits := uint64(1) << f.channelNum
-	channelBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(channelBytes, channelBits)
-	buffer = append(buffer, channelBytes...)
-
-	buffer = append(buffer, 2)
-	buffer = append(buffer, 0, 1)
-	buffer = append(buffer, 76)
-
-	length := len(buffer) - 2
-	binary.BigEndian.PutUint16(buffer[:2], uint16(length))
-
-	return buffer
-}
-
-func (f *FyersDataSocket) createFullModeMessage() []byte {
-	buffer := make([]byte, 0, 20)
-
-	buffer = append(buffer, 0, 0)
-
-	buffer = append(buffer, 12)
-
-	buffer = append(buffer, 2)
-
-	buffer = append(buffer, 1)
-	buffer = append(buffer, 0, 8)
-	channelBits := uint64(1) << f.channelNum
-	channelBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(channelBytes, channelBits)
-	buffer = append(buffer, channelBytes...)
-
-	buffer = append(buffer, 2)
-	buffer = append(buffer, 0, 1)
-	buffer = append(buffer, 70)
-
-	length := len(buffer) - 2
-	binary.BigEndian.PutUint16(buffer[:2], uint16(length))
-
-	return buffer
-}
-
-func (f *FyersDataSocket) createSubscriptionMessage(symbols map[string]string) []byte {
-
-	symbolsData := make([]byte, 0)
-	symbolsData = append(symbolsData, 0, 0)
-
-	symbolCount := 0
-	for hsmSymbol := range symbols {
-		symbolBytes := []byte(hsmSymbol)
-		symbolsData = append(symbolsData, byte(len(symbolBytes)))
-		symbolsData = append(symbolsData, symbolBytes...)
-		symbolCount++
-	}
-
-	binary.BigEndian.PutUint16(symbolsData[:2], uint16(symbolCount))
-
-	dataLen := 18 + len(symbolsData) + len(f.accessToken) + len(f.source)
-
-	buffer := make([]byte, 0, dataLen)
-
-	lengthBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(lengthBytes, uint16(dataLen))
-	buffer = append(buffer, lengthBytes...)
-
-	buffer = append(buffer, 4)
-
-	buffer = append(buffer, 2)
-
-	buffer = append(buffer, 1)
-	symbolsLenBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(symbolsLenBytes, uint16(len(symbolsData)))
-	buffer = append(buffer, symbolsLenBytes...)
-	buffer = append(buffer, symbolsData...)
-
-	buffer = append(buffer, 2)
-	buffer = append(buffer, 0, 1)
-	buffer = append(buffer, byte(f.channelNum))
-
-	return buffer
-}
-
-func (f *FyersDataSocket) createUnsubscriptionMessage(symbols map[string]string) []byte {
-
-	symbolsData := make([]byte, 0)
-	symbolsData = append(symbolsData, 0, 0)
-
-	symbolCount := 0
-	for hsmSymbol := range symbols {
-		symbolBytes := []byte(hsmSymbol)
-		symbolsData = append(symbolsData, byte(len(symbolBytes)))
-		symbolsData = append(symbolsData, symbolBytes...)
-		symbolCount++
-	}
-
-	binary.BigEndian.PutUint16(symbolsData[:2], uint16(symbolCount))
-
-	dataLen := 18 + len(symbolsData) + len(f.accessToken) + len(f.source)
-
-	buffer := make([]byte, 0, dataLen)
-
-	lengthBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(lengthBytes, uint16(dataLen))
-	buffer = append(buffer, lengthBytes...)
-
-	buffer = append(buffer, 5)
-
-	buffer = append(buffer, 2)
-
-	buffer = append(buffer, 1)
-	symbolsLenBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(symbolsLenBytes, uint16(len(symbolsData)))
-	buffer = append(buffer, symbolsLenBytes...)
-	buffer = append(buffer, symbolsData...)
-
-	buffer = append(buffer, 2)
-	buffer = append(buffer, 0, 1)
-	buffer = append(buffer, byte(f.channelNum))
-
-	return buffer
-}
-
-func slicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+// enqueueInChunks queues one frame per symbolChunkSize keys.
+func (f *FyersDataSocket) enqueueInChunks(keys []string, build func(chunk []string) []byte) {
+	for start := 0; start < len(keys); start += symbolChunkSize {
+		if start > 0 {
+			time.Sleep(symbolChunkDelay)
 		}
+		end := start + symbolChunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		f.messageQueue <- build(keys[start:end])
 	}
-	return true
 }
 
+// Subscribe subscribes to symbols. dataType is "SymbolUpdate" or "DepthUpdate".
+// Call it from the onConnect callback so it runs again after a reconnect.
 func (f *FyersDataSocket) Subscribe(symbols []string, dataType string) {
+	strategy := f.currentStrategy()
+	if strategy == nil {
+		f.emitError(DataError{"error": errNotConnected.Error()})
+		return
+	}
 	f.dataType = dataType
 
-	sc := newSymbolConversion(f.accessToken, dataType, f.logPath)
-	dataDict, wrongSymbols, dpIndexFlag, errorMsg := sc.symbolToHSMToken(symbols)
-
-	if errorMsg != "" || dataDict == nil {
-
-		f.mu.Lock()
-		cached := f.cachedSubscribeDataDict != nil && f.cachedSubscribeDataType == dataType && slicesEqual(f.cachedSubscribeSymbols, symbols)
-		dataDictToUse := f.cachedSubscribeDataDict
-		f.mu.Unlock()
-		if cached && dataDictToUse != nil {
-			f.mu.Lock()
-			for hsm, userSym := range dataDictToUse {
-				f.symbolDict[hsm] = userSym
-			}
-			f.mu.Unlock()
-			msg := f.createSubscriptionMessage(dataDictToUse)
-			f.messageQueue <- msg
-			return
-		}
-		if f.OnError != nil {
-			f.OnError(DataError{"error": errorMsg})
-		}
+	dataDict := strategy.convertSymbols(symbols, dataType)
+	if dataDict == nil {
 		return
 	}
 
+	keys := make([]string, 0, len(dataDict))
 	f.mu.Lock()
-	f.cachedSubscribeSymbols = make([]string, len(symbols))
-	copy(f.cachedSubscribeSymbols, symbols)
-	f.cachedSubscribeDataType = dataType
-	f.cachedSubscribeDataDict = make(map[string]string, len(dataDict))
-	for k, v := range dataDict {
-		f.cachedSubscribeDataDict[k] = v
-	}
-	for hsm, userSym := range dataDict {
-		f.symbolDict[hsm] = userSym
+	for key, userSym := range dataDict {
+		f.symbolDict[key] = userSym
+		keys = append(keys, key)
 	}
 	f.mu.Unlock()
 
-	if len(wrongSymbols) > 0 {
-		if f.OnError != nil {
-			f.OnError(DataError{"invalid_symbols": wrongSymbols})
-		}
-	}
-
-	if dpIndexFlag {
-		if f.OnError != nil {
-			f.OnError(DataError{"error": INDEX_DEPTH_ERROR_MESSAGE})
-		}
-	}
-
-	msg := f.createSubscriptionMessage(dataDict)
-	f.messageQueue <- msg
+	f.enqueueInChunks(keys, func(chunk []string) []byte {
+		return strategy.subscriptionMsg(chunk, dataType)
+	})
 }
 
+// Unsubscribe unsubscribes from symbols previously subscribed with dataType.
 func (f *FyersDataSocket) Unsubscribe(symbols []string, dataType string) {
+	strategy := f.currentStrategy()
+	if strategy == nil {
+		f.emitError(DataError{"error": errNotConnected.Error()})
+		return
+	}
 
-	sc := newSymbolConversion(f.accessToken, dataType, f.logPath)
-	dataDict, _, _, _ := sc.symbolToHSMToken(symbols)
+	dataDict := strategy.convertSymbols(symbols, dataType)
+	if dataDict == nil {
+		return
+	}
 
-	msg := f.createUnsubscriptionMessage(dataDict)
-	f.messageQueue <- msg
+	keys := make([]string, 0, len(dataDict))
+	for key := range dataDict {
+		keys = append(keys, key)
+	}
+
+	f.enqueueInChunks(keys, func(chunk []string) []byte {
+		return strategy.unsubscriptionMsg(chunk, dataType)
+	})
 }
 
 func (f *FyersDataSocket) KeepRunning() {
@@ -1568,13 +958,9 @@ func (f *FyersDataSocket) KeepRunning() {
 	for {
 		select {
 		case <-ticker.C:
-			if f.wsRun != nil && f.connected {
-				err := f.wsRun.WriteMessage(websocket.TextMessage, []byte("ping"))
-				if err != nil {
-					if f.OnError != nil {
-						f.OnError(DataError{"error": err.Error()})
-					}
-				}
+			err := f.write(websocket.TextMessage, []byte("ping"))
+			if err != nil && !errors.Is(err, errNotConnected) {
+				f.emitError(DataError{"error": err.Error()})
 			}
 		case <-f.stopChan:
 			return
@@ -1610,123 +996,4 @@ func (f *FyersDataSocket) IsConnected() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.connected && f.wsRun != nil
-}
-
-func (f *FyersDataSocket) handleResumePauseResponse(data []byte, respType int) {
-
-	if f.OnMessage != nil {
-		messageType := "resume"
-		if respType == 7 {
-			messageType = "pause"
-		}
-		f.OnMessage(DataResponse{
-			"type": messageType,
-			"data": data,
-		})
-	}
-}
-
-func (f *FyersDataSocket) handleLiteFullModeResponse(data []byte) {
-	if len(data) < 4 {
-		return
-	}
-
-	offset := 3
-	if offset+1 >= len(data) {
-		return
-	}
-	fieldCount := data[offset]
-	offset += 1
-
-	if fieldCount >= 1 && offset+1+2 < len(data) {
-		offset += 1
-		fieldLength := binary.BigEndian.Uint16(data[offset : offset+2])
-		offset += 2
-
-		if offset+int(fieldLength) <= len(data) {
-			stringVal := string(data[offset : offset+int(fieldLength)])
-
-			if stringVal == "K" {
-				if f.OnMessage != nil {
-					messageType := FULL_MODE_TYPE
-					message := FULL_MODE
-					if f.lite {
-						messageType = LITE_MODE_TYPE
-						message = LITE_MODE
-					}
-					f.OnMessage(DataResponse{
-						"type":    messageType,
-						"code":    SUCCESS_CODE,
-						"message": message,
-						"s":       SUCCESS,
-					})
-				}
-			} else {
-				if f.OnError != nil {
-					f.OnError(DataError{
-						"code":    MODE_ERROR_CODE,
-						"message": MODE_CHANGE_ERROR,
-						"s":       ERROR,
-					})
-				}
-			}
-		}
-	}
-}
-
-func (f *FyersDataSocket) handleLiteModeData(data []byte, offset int, fieldMappings map[string][]string) int {
-	if offset+2 >= len(data) {
-		return offset
-	}
-
-	topicID := binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	if topicName, exists := f.scripsSym[topicID]; exists {
-		if offset+4 <= len(data) {
-			value := int32(binary.BigEndian.Uint32(data[offset : offset+4]))
-			offset += 4
-
-			if value != -2147483648 && len(fieldMappings["data_val"]) > 0 {
-				last := f.lastLtpScrips[topicName]
-				if last != value {
-					f.lastLtpScrips[topicName] = value
-					fieldName := fieldMappings["data_val"][0]
-					if f.resp[topicName] == nil {
-						f.resp[topicName] = make(map[string]interface{})
-					}
-					f.resp[topicName][fieldName] = value
-					f.resp[topicName]["type"] = "sf"
-					processedResponse := f.applyPrecisionAndMultiplier(f.resp[topicName], "scrips")
-					if f.OnMessage != nil {
-						f.OnMessage(DataResponse(processedResponse))
-					}
-				}
-			}
-		}
-	} else if topicName, exists := f.indexSym[topicID]; exists {
-		if offset+4 <= len(data) {
-			value := int32(binary.BigEndian.Uint32(data[offset : offset+4]))
-			offset += 4
-
-			if value != -2147483648 && len(fieldMappings["index_val"]) > 0 {
-				last := f.lastLtpIndex[topicName]
-				if last != value {
-					f.lastLtpIndex[topicName] = value
-					fieldName := fieldMappings["index_val"][0]
-					if f.resp[topicName] == nil {
-						f.resp[topicName] = make(map[string]interface{})
-					}
-					f.resp[topicName][fieldName] = value
-					f.resp[topicName]["type"] = "if"
-					processedResponse := f.applyPrecisionAndMultiplier(f.resp[topicName], "index")
-					if f.OnMessage != nil {
-						f.OnMessage(DataResponse(processedResponse))
-					}
-				}
-			}
-		}
-	}
-
-	return offset
 }

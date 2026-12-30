@@ -755,6 +755,7 @@ type DataSocketRequest struct {
 	Symbols  []string
 	DataType string
 	LiteMode bool
+	Protocol string // "protobuf" or "binary"; empty uses binary
 }
 
 type OrderSocketRequest struct {

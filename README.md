@@ -289,6 +289,7 @@ func main() {
 		onClose,     // Callback function to handle WebSocket connection close events
 		onError,     // Callback function to handle WebSocket errors
 		onMessage,   // Callback function to handle incoming messages from the WebSocket
+		// fyersws.PROTOCOL_PROTOBUF, // Optional: use protobuf instead of the default binary protocol
 	)
 
 	err := dataSocket.Connect()
@@ -587,6 +588,7 @@ dataSocket = fyersws.NewFyersDataSocket(
     onClose,     // Callback function to handle WebSocket connection close events
     onError,     // Callback function to handle WebSocket errors
     onMessage,   // Callback function to handle incoming messages from the WebSocket
+    // fyersws.PROTOCOL_PROTOBUF, // Optional: use protobuf instead of the default binary protocol
 )
 
 err := dataSocket.Connect()
