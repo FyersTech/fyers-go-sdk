@@ -30,6 +30,7 @@ func DataSocket(fyModel *FyersModel, webSocketRequest DataSocketRequest) (map[st
 		onDataClose,               // Callback function to handle WebSocket connection close events
 		onDataError,               // Callback function to handle WebSocket errors
 		onDataMessage,             // Callback function to handle incoming messages from the WebSocket
+		webSocketRequest.Protocol, // Wire protocol: fyersws.PROTOCOL_PROTOBUF or fyersws.PROTOCOL_BINARY
 	)
 
 	err := dataSocket.Connect()
@@ -133,4 +134,3 @@ func onOrderError(message fyersws.OrderError) {
 func onOrderClose(message fyersws.OrderClose) {
 	fmt.Printf("Response: %s\n", message)
 }
-
